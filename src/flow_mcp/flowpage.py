@@ -94,9 +94,29 @@ ASPECT_RE = {"9:16": r"crop_9_16\s*9:16", "16:9": r"crop_16_9\s*16:9",
 CHIP_ASPECT_CHECKED = ("9:16", "16:9")  # the chip text is only known to carry these two
 COUNT_RE = r"^\s*x{n}\s*$"
 DURATION_RE = r"^\s*{n}s\s*$"
-MODEL_LABEL = {"nano_banana_2": "Nano Banana 2.1", "omni_flash": "Omni 1.1 Flash"}  # label in chip/panel; Flow renamed NB2 to "Nano Banana 2.1" (live 2026-10-07)
+RES_720_RE = r"^\s*720p\s*$"  # panel text "360p info 720p"
+MODEL_LABEL = {"nano_banana_2": "Nano Banana 2.1", "omni_flash": "Omni 1.1 Flash", "omni_flash_12": "Omni 1.2 Flash", "veo_lite": "Veo 3.1 - Lite"}  # label in chip/panel; Flow renamed NB2 to "Nano Banana 2.1" (live 2026-10-07)
 PROJECT_ID_RE = re.compile(r"/project/([0-9a-f-]{36})")
 THUMB_WAIT_MS = 5000  # how long a prompt-bar thumbnail may take to appear after Add
+
+# --- the new "agent bar" UI (rolled out per account, seen live) -------------------------------
+# Proven live on a new-UI account. The prompt bar opens in AGENT mode (AGENT_BAR) and every reload goes back to it. Typing "/"
+# lists DIRECT_OPTION items ("Direct generation - skips agent"); /animate = the old Video > Frames bar (Start /
+# End chips, the Settings trigger) without the Image/Video and Frames/Ingredients toggles. CLIPS ONLY: stills
+# on the agent bar are refused (no proven path). A page without AGENT_BAR runs the old-UI code unchanged.
+AGENT_BAR = "button.agent-settings-button"
+DIRECT_OPTION = ".direct-command-option"
+DIRECT_ANIMATE = "/animate"
+DIRECT_REMOVE = 'button[aria-label="Remove command"]'  # the command chip: present = a /command is on
+CHANGELOG_ACTIONS = ".change-log-modal-actions"         # "A more powerful Flow" news window: closed with Escape only
+DIRECT_DETECT_S = 60                                    # how long a fresh load may take to show either bar
+DIRECT_PRICE = {"omni_flash_12": 24, "veo_lite": 5}     # credits Flow's own panel must quote for one /animate clip
+# A walkthrough overlay can sit in .cdk-overlay-container and swallow clicks. UNVERIFIED live: its close control
+# was never seen, so only a single button whose label/text is exactly one of WALKTHROUGH_CLOSE_RE is clicked;
+# anything else fails closed (UI_CHANGED). Never Escape, never a click on the shield itself.
+WALKTHROUGH_SHIELD = ".cdk-overlay-container .walkthrough-click-shield"
+WALKTHROUGH_CLOSE_RE = re.compile(r"^\s*(close|skip|skip tour|dismiss)\s*$", re.I)
+SHIELD_GRACE_S = None  # None = wait the page's UI timeout (45 s): the proven path rode a shield out on the click retry, so a shorter grace could stall a fire that works today
 
 
 def _is_media(headers: dict, body: bytes) -> bool:
@@ -109,7 +129,8 @@ def _is_media(headers: dict, body: bytes) -> bool:
 
 class FlowPage:
     def __init__(self, browser):
-        self.browser, self.ui_timeout_ms, self.balance = browser, 5000, None
+        # 5000 -> 45000: new-UI pages took over 15 s to settle on every lane
+        self.browser, self.ui_timeout_ms, self.balance = browser, 45000, None
         self.mode = None  # "image" | "frames" | "video" once set_settings ran; None = unknown (upload)
         if hasattr(browser, "on_response"):
             browser.on_response(self._on_response)
@@ -279,6 +300,13 @@ class FlowPage:
     def set_settings(self, mode: str, model: str, count: int, duration: int | None = None,
                      video_mode: str | None = None, aspect: str = "9:16") -> None:
         p = self._p()
+        self._shield(p)
+        if mode != "video":
+            if self._shown(p, AGENT_BAR) or self._shown(p, DIRECT_REMOVE):  # the bar, or a /command already on
+                raise FlowError("UI_CHANGED", "stills on the new agent bar are not supported (no proven path) - "
+                                              "fire stills from an old-UI account")
+        elif self._direct(p):
+            return self._set_direct(p, model, count, duration, video_mode, aspect)
         if mode not in MODE_RE or aspect not in ASPECT_RE or not 1 <= int(count) <= 4:
             raise FlowError("SETTINGS_MISMATCH", f"unsupported mode={mode} aspect={aspect} count={count}")
         if model not in MODEL_LABEL:
@@ -312,6 +340,99 @@ class FlowPage:
         if f"x{int(count)}" not in chip_text or (aspect in CHIP_ASPECT_CHECKED and aspect.replace(":", "_") not in chip_text):
             raise FlowError("SETTINGS_MISMATCH", f"chip reads {chip_text!r}, wanted {aspect} x{count}")
         self._agent_off(p)
+
+    # --- new agent-bar UI: /animate direct generation (clips only) -------------------------------
+    @staticmethod
+    def _shown(p, sel: str) -> bool:
+        return p.locator(sel + " >> visible=true").count() > 0
+
+    def _in_direct(self, p) -> bool:
+        """The bar is in a /command (the agent bar is gone): read from the DOM, never from a flag."""
+        return self._shown(p, DIRECT_REMOVE) and not self._shown(p, AGENT_BAR)
+
+    def _shield(self, p) -> None:
+        """A visible walkthrough click-shield swallows every click. Dismiss it only through exactly one visible
+        close/skip button in the overlay container, then require it gone; otherwise fail closed."""
+        end = time.time() + (SHIELD_GRACE_S if SHIELD_GRACE_S is not None else self.ui_timeout_ms / 1000)
+        while self._shown(p, WALKTHROUGH_SHIELD) and time.time() < end:
+            p.wait_for_timeout(250)
+        if not self._shown(p, WALKTHROUGH_SHIELD):
+            return
+        btns = p.locator(".cdk-overlay-container button >> visible=true")
+        hits = [btns.nth(i) for i in range(btns.count())
+                if WALKTHROUGH_CLOSE_RE.match(btns.nth(i).get_attribute("aria-label") or "")
+                or WALKTHROUGH_CLOSE_RE.match(btns.nth(i).inner_text() or "")]
+        if len(hits) != 1:
+            raise FlowError("UI_CHANGED", f"{WALKTHROUGH_SHIELD} covers the page and {len(hits)} close/skip "
+                                          "controls were found (need exactly 1) - not clicking through it")
+        hits[0].click()
+        end = time.time() + 5
+        while self._shown(p, WALKTHROUGH_SHIELD) and time.time() < end:
+            p.wait_for_timeout(250)
+        if self._shown(p, WALKTHROUGH_SHIELD):
+            raise FlowError("UI_CHANGED", f"{WALKTHROUGH_SHIELD} still up after its close/skip control")
+
+    def _direct(self, p) -> bool:
+        """True once the bar is in /animate (entered from the agent bar here if needed); False on the old
+        layout (neither the agent bar nor a command). Idempotent: an /animate bar is left as it is."""
+        if not getattr(self, "_changelog", False):  # one handler per FlowPage
+            self._changelog = True                   # Escape only, and only for this window (no terms, no purchase)
+            p.add_locator_handler(p.locator(CHANGELOG_ACTIONS), lambda *_: p.keyboard.press("Escape"))
+        end = time.time() + DIRECT_DETECT_S
+        while time.time() < end and not any(self._shown(p, s) for s in (AGENT_BAR, DIRECT_REMOVE, SETTINGS_CHIP, AGENT_PILL)):
+            p.wait_for_timeout(250)
+        if not self._shown(p, AGENT_BAR):
+            return self._shown(p, DIRECT_REMOVE)
+        if self._editor_text(p):
+            raise FlowError("UI_CHANGED", "agent bar with text in it - not touching it")
+        self._shield(p)
+        p.locator(EDITOR).first.click()
+        p.keyboard.type("/")
+        opt = p.locator(DIRECT_OPTION).filter(has_text=DIRECT_ANIMATE)
+        try:
+            opt.first.wait_for(state="visible", timeout=self.ui_timeout_ms)
+            opt.first.click()
+            p.locator(DIRECT_REMOVE).first.wait_for(state="visible", timeout=self.ui_timeout_ms)
+            p.locator(SETTINGS_CHIP).first.wait_for(state="visible", timeout=self.ui_timeout_ms)
+        except Exception:
+            raise FlowError("UI_CHANGED", f"{DIRECT_ANIMATE} did not open from the agent bar") from None
+        if self._shown(p, AGENT_BAR) or self._editor_text(p):
+            raise FlowError("UI_CHANGED", f"still the agent bar after {DIRECT_ANIMATE}")
+        return True
+
+    def _set_direct(self, p, model: str, count: int, duration: int | None, video_mode: str | None,
+                    aspect: str) -> None:
+        """/animate settings: one Frames clip on a priced model; Flow's own panel must quote that price."""
+        if video_mode != "frames" or model not in DIRECT_PRICE or int(count) != 1:
+            raise FlowError("SETTINGS_MISMATCH", f"the agent-bar UI fires one Frames clip on {sorted(DIRECT_PRICE)}, "
+                                                 f"got {video_mode}/{model} x{count}")
+        if aspect not in ASPECT_RE:
+            raise FlowError("SETTINGS_MISMATCH", f"unsupported aspect={aspect}")
+        self.mode = "frames"
+        self._open_panel(p)
+        self._select_model(p, MODEL_LABEL[model])
+        if not (p.locator(TOGGLE).count() and p.locator(TOGGLE).first.is_visible()):
+            self._open_panel(p)
+        wanted = {"aspect": ASPECT_RE[aspect], "count": COUNT_RE.format(n=1)}
+        if self._toggle(p, RES_720_RE).count():
+            wanted["resolution"] = RES_720_RE
+        dur = DURATION_RE.format(n=int(duration or 8))
+        if self._toggle(p, dur).count():
+            wanted["duration"] = dur
+        got = self._apply(p, wanted)
+        if not all(got.values()) or not self._model_selected(p, MODEL_LABEL[model]):
+            raise FlowError("SETTINGS_MISMATCH", f"not selected: {[n for n, ok in got.items() if not ok]}, model {model}")
+        p.wait_for_timeout(400)
+        pane = p.locator(".cdk-overlay-pane", has=p.locator(TOGGLE)).first.inner_text()
+        quoted = re.search(r"will use (\d+) credit", pane)
+        if not quoted or int(quoted.group(1)) != DIRECT_PRICE[model]:
+            raise FlowError("SETTINGS_MISMATCH", f"Flow quotes {quoted.group(1) if quoted else 'no'} credits for "
+                                                 f"{model}, expected {DIRECT_PRICE[model]}")
+        self._close_panel(p)
+        chip = p.locator(SETTINGS_CHIP).first.inner_text()
+        if "x1" not in chip or aspect.replace(":", "_") not in chip or not re.search(r"\b%ds\b" % int(duration or 8), chip):
+            raise FlowError("SETTINGS_MISMATCH", f"chip reads {chip!r}, wanted {aspect} {duration or 8}s x1")
+        self._direct_on = True
 
     def _model_selected(self, p, label: str) -> bool:
         t = p.locator(MODEL_TRIGGER)
@@ -359,7 +480,11 @@ class FlowPage:
     def _wait_prompt_box(self, p) -> None:
         """The prompt box renders seconds after a project load. Image mode waits for Add-ingredients
         ONLY (a leftover filled frame chip is not the ready signal - review r1); Frames mode accepts the
-        Start chip or a filled frame; unknown mode (upload) takes any attach control."""
+        Start chip or a filled frame; unknown mode (upload) takes any attach control.
+        On the agent-bar UI a non-image mode first enters /animate (every reload drops back to the agent bar)."""
+        self._shield(p)
+        if self.mode != "image":
+            self._direct(p)
         if self.mode == "image":
             sel = ATTACH_OPEN
         elif self.mode == "frames":
@@ -419,6 +544,13 @@ class FlowPage:
             if line == name or (Path(line).suffix and Path(line).stem == name):
                 return True
         return False
+
+    def _start_took(self, p) -> bool:
+        """/animate: the row click put the image straight into the Start slot and
+        closed the picker - picker gone, one filled frame, one image, no empty Start chip."""
+        return (not p.locator(PICKER_ROW).count() and p.locator(FRAME_FILLED).count() == 1
+                and p.locator(PROMPT_BOX_IMG).count() == 1
+                and not p.locator(START_CHIP).filter(has_text=START_CHIP_RE).count())
 
     def _previews(self, p, name: str) -> bool:
         """The picker preview shows exactly `name` (alt "Preview of <title>"; "ref2.png" is not "ref")."""
@@ -504,6 +636,7 @@ class FlowPage:
         before = p.locator(thumb_sel).count()
         if self._open_picker(p) == "start" and not frames:
             raise FlowError("UI_CHANGED", "picker kind changed between checks")
+        direct = frames and self._in_direct(p)  # /animate: a row click fills the Start slot itself
         p.locator(PICKER_SEARCH).first.fill(name)
         p.wait_for_timeout(800)
         # the search is a substring filter: LIVE 2026-09-30 "ref" also listed ref2.png - keep only
@@ -520,6 +653,11 @@ class FlowPage:
         # so never "visible" - T7 smoke run 2): wait for its alt to name the ref instead
         end = time.time() + self.ui_timeout_ms / 1000
         while not self._previews(p, name) and time.time() < end:
+            if direct and self._start_took(p):
+                p.wait_for_timeout(500)  # settle: nothing may be added or dropped after the click
+                if p.locator(PROMPT_BOX_IMG).count() != 1:
+                    raise FlowError("REF_NOT_ATTACHED", f"{name!r}: the Start image did not stay - not firing")
+                return
             p.wait_for_timeout(150)
         if not self._previews(p, name):
             alt = self._preview_alt(p)
@@ -573,6 +711,7 @@ class FlowPage:
 
     def type_prompt(self, text: str) -> None:
         p = self._p()
+        self._shield(p)
         if self._editor_text(p):
             raise FlowError("UI_CHANGED", "prompt editor not empty before typing - reset() first")
         p.locator(EDITOR).first.click()
@@ -606,6 +745,12 @@ class FlowPage:
     def fire(self) -> None:
         """Raises FlowError only before its click (the service marks those attempts not_fired)."""
         p = self._p()
+        self._shield(p)
+        if getattr(self, "_direct_on", False) or self._shown(p, AGENT_BAR) or self._shown(p, DIRECT_REMOVE):
+            # the last look before the click on the agent-bar UI: /animate on, exactly one start image
+            if self._shown(p, AGENT_BAR) or not self._shown(p, DIRECT_REMOVE) or p.locator(PROMPT_BOX_IMG).count() != 1:
+                raise FlowError("UI_CHANGED", f"not in {DIRECT_ANIMATE} with one start image right before the click "
+                                              "- not firing")
         btn = self._fire_button(p)
         self._agent_off(p)  # re-read the Agent pill rule right before the click
         btn.click()
@@ -630,6 +775,7 @@ class FlowPage:
         flight). The editor must already be empty (a real fire consumes it) - else fail closed. Leftover
         frame / ingredient chips are removed with their own chip clicks; any thumbnail left -> UI_CHANGED."""
         p = self._p()
+        self._shield(p)
         if self._editor_text(p):
             raise FlowError("UI_CHANGED", "prompt editor not empty before an in-place fire - refusing to "
                                           "reload while queued fires are in flight")
